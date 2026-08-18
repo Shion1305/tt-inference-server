@@ -91,10 +91,10 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                 self.logger.info(
                     f"Device {self.device_id}: Starting model warmup with {len(dummy_audio)} samples"
                 )
-                await self.pipeline(dummy_audio)
+                await self.pipeline(dummy_audio, language="en")
                 if self.settings.max_batch_size > 1:
                     warmup_batch = [dummy_audio, dummy_audio]
-                    await self.pipeline(warmup_batch)
+                    await self.pipeline(warmup_batch, language=["en", "en"])
                 self.logger.info(
                     f"Device {self.device_id}: Model warmup completed successfully"
                 )
@@ -130,7 +130,14 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             if self.ttnn_device is None:
                 raise RuntimeError("TTNN device not initialized")
 
-            if requests.__len__() > 1 or self.settings.max_batch_size > 1:
+            has_streaming_request = any(request.stream for request in requests)
+            if len(requests) > 1 and has_streaming_request:
+                raise ValueError(
+                    "Streaming Whisper requests cannot share a device batch"
+                )
+            if len(requests) > 1 or (
+                self.settings.max_batch_size > 1 and not has_streaming_request
+            ):
                 return await self._execute_pipeline_batch(
                     requests, [self._create_generation_params(req) for req in requests]
                 )
@@ -158,6 +165,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                     request.stream,
                     self._create_generation_params(request),
                     prompt=request.prompt,
+                    language=request.language,
                 )
 
                 if request.stream:
@@ -187,6 +195,17 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             generation_params.return_timestamps = request.return_timestamps
 
         return generation_params
+
+    @staticmethod
+    def _extract_generation_result(result, batch_index=0):
+        output = result.output
+        is_final = (
+            output[-1]
+            if len(output) in {4, 6} and isinstance(output[-1], bool)
+            else None
+        )
+        text, start, end = TextUtils.extract_text([output[0][batch_index]])
+        return text, start, end, result.languages[batch_index], is_final
 
     def _validate_and_extract_request(
         self, requests: list[AudioProcessingRequest]
@@ -223,19 +242,19 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
         return request
 
     async def _execute_pipeline(
-        self, audio_data, stream, generation_params, prompt=None
+        self, audio_data, stream, generation_params, prompt=None, language=None
     ):
         """Main pipeline execution method"""
         try:
             if stream:
                 # Return the async generator
                 return self._execute_pipeline_streaming(
-                    audio_data, generation_params, prompt
+                    audio_data, generation_params, prompt, language
                 )
             else:
                 # Return the single result
                 return await self._execute_pipeline_non_streaming(
-                    audio_data, generation_params, prompt
+                    audio_data, generation_params, prompt, language
                 )
 
         except Exception as e:
@@ -281,12 +300,15 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                 stream=False,
                 generation_params=generation_params,
                 prompt=prompt,
+                language=[request.language for request in requests],
             )
 
             responses = []
-            if result and result[0]:
-                for index, text in enumerate(result[0]):
-                    cleaned_text, start, end = TextUtils.extract_text(text)
+            if result is not None:
+                for index in range(len(requests)):
+                    cleaned_text, start, end, language, _ = (
+                        self._extract_generation_result(result, index)
+                    )
                     responses.append(
                         AudioTextResponse(
                             text=cleaned_text,
@@ -294,6 +316,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                             start=start,
                             end=end,
                             segments=[],
+                            language=language,
                         )
                     )
 
@@ -306,7 +329,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             raise RuntimeError(f"Audio processing failed: {str(e)}") from e
 
     async def _execute_pipeline_streaming(
-        self, audio_data, generation_params, prompt=None
+        self, audio_data, generation_params, prompt=None, language=None
     ):
         """Async generator for streaming results"""
         generator = await self.pipeline(
@@ -314,13 +337,14 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             stream=True,
             generation_params=generation_params,
             prompt=prompt,
+            language=language,
         )
 
         for item in generator:
             yield item
 
     async def _execute_pipeline_non_streaming(
-        self, audio_data, generation_params, prompt=None
+        self, audio_data, generation_params, prompt=None, language=None
     ):
         """Non-streaming pipeline execution"""
         result = await self.pipeline(
@@ -328,6 +352,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             stream=False,
             generation_params=generation_params,
             prompt=prompt,
+            language=language,
         )
 
         if result is None:
@@ -341,6 +366,9 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
         final_text = ""
         speakers_set = set()
         chunk_count = 0
+        language = request.language
+        start = None
+        end = None
 
         for i, segment in enumerate(request._segments):
             start_time = segment["start"]
@@ -367,6 +395,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                 request.stream,
                 self._create_generation_params(request),
                 prompt=request.prompt,
+                language=language,
             )
 
             segment_prefix = f"[{speaker}] "
@@ -374,13 +403,14 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             segment_text_parts = []
 
             async for partial_result in async_generator:
-                text_part, start, end = TextUtils.extract_text(partial_result)
-                # Check is_final flag
-                if isinstance(partial_result, tuple) and len(partial_result) >= 4:
-                    is_final = partial_result[3]
-                    if is_final:
-                        final_text = text_part
-                        break
+                text_part, start, end, selected_language, is_final = (
+                    self._extract_generation_result(partial_result)
+                )
+                if language is None:
+                    language = selected_language
+                if is_final:
+                    final_text = text_part
+                    break
 
                 # Add speaker prefix to first token for streaming display
                 if first_token:
@@ -429,6 +459,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             speakers=speakers,
             start=start,
             end=end,
+            language=language,
         )
 
         yield {
@@ -443,6 +474,9 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
         segments = []
         full_text_parts = []
         speakers_set = set()
+        language = request.language
+        start = None
+        end = None
 
         duration = 0.0
 
@@ -469,9 +503,14 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                 request.stream,
                 self._create_generation_params(request),
                 prompt=request.prompt,
+                language=language,
             )
 
-            cleaned_text, start, end = TextUtils.extract_text(segment_result)
+            cleaned_text, start, end, selected_language, _ = (
+                self._extract_generation_result(segment_result)
+            )
+            if language is None:
+                language = selected_language
 
             segment = AudioTextSegment(
                 id=i,
@@ -496,6 +535,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                 speakers=speakers,
                 start=start,
                 end=end,
+                language=language,
             )
         ]
 
@@ -504,16 +544,19 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
     ):
         chunk_count = 0
         final_text = ""
+        language = request.language
+        start = None
+        end = None
 
         async for chunk in result_generator:
-            cleaned_text, start, end = TextUtils.extract_text(chunk)
-
-            # Check is_final flag
-            if isinstance(chunk, tuple) and len(chunk) >= 4:
-                is_final = chunk[3]
-                if is_final:
-                    final_text = cleaned_text
-                    break
+            cleaned_text, start, end, selected_language, is_final = (
+                self._extract_generation_result(chunk)
+            )
+            if language is None:
+                language = selected_language
+            if is_final:
+                final_text = cleaned_text
+                break
 
             # Yield non-empty chunks
             if not cleaned_text:
@@ -532,6 +575,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             duration=request._duration,
             start=start,
             end=end,
+            language=language,
         )
 
         yield {
@@ -546,12 +590,13 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
         return True
 
     def _format_non_streaming_result(self, result, duration):
-        text, start, end = TextUtils.extract_text(result)
+        text, start, end, language, _ = self._extract_generation_result(result)
         final_result = AudioTextResponse(
             text=text,
             duration=duration,
             start=start,
             end=end,
+            language=language,
         )
         return [final_result]
 
@@ -574,11 +619,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
             self.logger.debug(
                 f"Device {self.device_id}: Model loaded to bfloat16 and set to eval mode"
             )
-            processor = AutoProcessor.from_pretrained(
-                model_weights_path,
-                task=self.settings.audio_task,
-                language=self.settings.audio_language,
-            )
+            processor = AutoProcessor.from_pretrained(model_weights_path)
             self.logger.debug(f"Device {self.device_id}: Processor loaded successfully")
             feature_extractor = AutoFeatureExtractor.from_pretrained(model_weights_path)
             config = hf_ref_model.config
@@ -737,6 +778,7 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                     Union[GenerationParams, List[GenerationParams]]
                 ] = None,
                 prompt: Optional[str] = None,
+                language: Optional[Union[str, List[Optional[str]]]] = None,
             ):
                 try:
                     # Validate pipeline inputs
@@ -778,11 +820,12 @@ class TTWhisperRunner(BaseMetalDeviceRunner):
                         return generator.generate(
                             current_batch=current_batch,
                             generation_params=generation_params,
-                            language=self.settings.audio_language,
+                            language=language,
                             task=self.settings.audio_task,
                             prompt=prompt or None,
                             stream_generation=stream,
                             return_perf_metrics=False,
+                            return_languages=True,
                         )
 
                     return await asyncio.to_thread(_run)

@@ -10,6 +10,16 @@ from config.settings import settings
 from domain.base_request import BaseRequest
 from pydantic import PrivateAttr, field_validator
 
+WHISPER_LANGUAGE_CODES = frozenset(
+    """
+    af am ar as az ba be bg bn bo br bs ca cs cy da de el en es et eu fa fi fo
+    fr gl gu ha he hi hr ht hu hy id is it ja jw ka kk km kn ko la lb ln lo lt
+    lv mg mi mk ml mn mr ms mt my ne nl nn no oc pa pl ps pt ro ru sa sd si sk
+    sl sn so sq sr su sv sw ta te tg th tk tl tr tt uk ur uz vi yi yo zh haw
+    yue
+    """.split()  # noqa: SIM905 - compact, auditable copy of Whisper's language codes
+)
+
 
 class AudioProcessingRequest(BaseRequest):
     # Required fields
@@ -31,11 +41,30 @@ class AudioProcessingRequest(BaseRequest):
     no_speech_threshold: Optional[float] = 0.6
     return_timestamps: Optional[bool] = False
     prompt: Optional[str] = ""
+    language: Optional[str] = None
 
     # Private fields for internal processing
     _audio_array: Optional[np.ndarray] = PrivateAttr(default=None)
     _segments: Optional[List[Dict[str, Union[float, str]]]] = PrivateAttr(default=None)
     _duration: float = PrivateAttr(default=0.0)
+
+    @field_validator("language", mode="before")
+    @classmethod
+    def normalize_and_validate_language(cls, language):
+        if language is None:
+            return None
+        if not isinstance(language, str):
+            # Pydantic validators must raise ValueError to produce a client-facing 422.
+            raise ValueError("language must be an ISO-639-1 code")  # noqa: TRY004
+
+        language = language.strip().lower()
+        if language in {"", "auto"}:
+            return None
+        if language not in WHISPER_LANGUAGE_CODES:
+            raise ValueError(
+                "Unsupported language code. Use a Whisper-supported language code such as 'en', 'ja', or 'zh'."
+            )
+        return language
 
     @field_validator("temperatures", mode="before")
     @classmethod

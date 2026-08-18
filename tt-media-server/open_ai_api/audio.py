@@ -19,10 +19,19 @@ from fastapi import (
     Security,
     UploadFile,
 )
+from fastapi.exceptions import RequestValidationError
 from fastapi.responses import StreamingResponse
 from model_services.base_service import BaseService
+from pydantic import ValidationError
 from resolver.service_resolver import service_resolver
 from security.api_key_checker import get_api_key
+
+
+def _create_audio_request(**data) -> AudioProcessingRequest:
+    try:
+        return AudioProcessingRequest(**data)
+    except ValidationError as exc:
+        raise RequestValidationError(exc.errors()) from exc
 
 
 async def parse_audio_request(
@@ -38,13 +47,14 @@ async def parse_audio_request(
     no_speech_threshold: Optional[float] = Form(None),
     return_timestamps: Optional[bool] = Form(False),
     prompt: Optional[str] = Form(None),
+    language: Optional[str] = Form(None),
 ) -> AudioProcessingRequest:
     content_type = request.headers.get("content-type", "").lower()
 
     if file is not None:
         file_content = await file.read()
 
-        return AudioProcessingRequest(
+        return _create_audio_request(
             file=file_content,
             stream=stream or False,
             response_format=response_format or ResponseFormat.VERBOSE_JSON.value,
@@ -58,10 +68,11 @@ async def parse_audio_request(
             no_speech_threshold=no_speech_threshold,
             return_timestamps=return_timestamps or False,
             prompt=prompt,
+            language=language,
         )
     if "application/json" in content_type:
         json_body = await request.json()
-        return AudioProcessingRequest(**json_body)
+        return _create_audio_request(**json_body)
     raise HTTPException(
         status_code=400,
         detail="Use either multipart/form-data with file upload or application/json",

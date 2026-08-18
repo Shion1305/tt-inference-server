@@ -924,6 +924,7 @@ def combine_transcription_responses(
         segments=combined_segments if combined_segments else None,
         speaker_count=combined_speaker_count,
         speakers=combined_speakers,
+        language=responses[0].language,
     )
 
     logger.info(
