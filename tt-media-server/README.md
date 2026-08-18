@@ -458,8 +458,31 @@ test_data.json file example:
 ```bash
 {
     "stream": false,
-    "file": "[base64 audio file]"
+    "file": "[base64 audio file]",
+    "language": "ja"
 }
+```
+
+`language` is optional. Supply a Whisper-supported language code such as `ja`,
+`en`, or `zh` to force the source language. When it is omitted, Whisper detects
+the language from the audio and `verbose_json` responses include the selected
+code. Plain `text` responses remain unchanged. For VAD- or diarization-split
+audio, detection runs on the first meaningful speech segment and that language is
+reused for the remaining segments.
+
+```bash
+# Auto-detect
+curl "$BASE_URL/v1/audio/transcriptions" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "file=@sample.mp3" \
+  -F "response_format=verbose_json"
+
+# Explicit override
+curl "$BASE_URL/v1/audio/transcriptions" \
+  -H "Authorization: Bearer $TOKEN" \
+  -F "file=@sample.mp3" \
+  -F "language=ja" \
+  -F "response_format=verbose_json"
 ```
 
 - File Upload (WAV/MP3): Send a multipart form data POST request to `/v1/audio/transcriptions` or `/v1/audio/translations`
@@ -1014,7 +1037,6 @@ These settings configure VLLM-based model runners and are grouped under `setting
 | `MAX_AUDIO_SIZE_BYTES` | `52428800` | Maximum allowed audio file size (50 MB in bytes) |
 | `DEFAULT_SAMPLE_RATE` | `16000` | Default audio sample rate for processing (16 kHz) |
 | `AUDIO_TASK` | `"transcribe"` | Specifies the audio processing task: transcription (speech-to-text in original language) or translation (speech-to-English or other supported language) |
-| `AUDIO_LANGUAGE` | `"English"` | Specifies the language for audio processing (transcription or translation). Supported languages depend on the selected Whisper model. |
 
 ## Video Generation Settings
 

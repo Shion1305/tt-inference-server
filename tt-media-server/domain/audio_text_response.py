@@ -43,6 +43,7 @@ class AudioTextResponse:
     speakers: Optional[List[str]] = None
     start: Optional[float] = None
     end: Optional[float] = None
+    language: Optional[str] = None
 
     def to_dict(self) -> Dict[str, Any]:
         result = {
@@ -64,6 +65,9 @@ class AudioTextResponse:
 
         if self.end is not None:
             result["end"] = self.end
+
+        if self.language is not None:
+            result["language"] = self.language
 
         return result
 
@@ -92,6 +96,9 @@ class AudioTextResponse:
 
         if "end" in data and data["end"] is not None:
             kwargs["end"] = data["end"]
+
+        if "language" in data and data["language"] is not None:
+            kwargs["language"] = data["language"]
 
         return cls(**kwargs)
 

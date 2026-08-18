@@ -40,6 +40,17 @@ class BaseService(ABC):
         """
         return results[0] if results else None
 
+    async def process_segments(self, request: BaseRequest, segments):
+        """Process independent segments concurrently and combine their results."""
+        segment_requests = [
+            self.create_segment_request(request, segment, i)
+            for i, segment in enumerate(segments)
+        ]
+        results = await asyncio.gather(
+            *(self.process(segment_request) for segment_request in segment_requests)
+        )
+        return self.combine_results(results)
+
     @log_execution_time(
         "Base processing request", TelemetryEvent.BASE_TOTAL_PROCESSING, None
     )
@@ -55,13 +66,7 @@ class BaseService(ABC):
             if not segments:
                 result = await self.process(request)
             else:
-                segment_requests = [
-                    self.create_segment_request(request, segment, i)
-                    for i, segment in enumerate(segments)
-                ]
-                tasks = [self.process(req) for req in segment_requests]
-                results = await asyncio.gather(*tasks)
-                result = self.combine_results(results)
+                result = await self.process_segments(request, segments)
 
             if result is not None:
                 return await self.post_process(result, input_request)

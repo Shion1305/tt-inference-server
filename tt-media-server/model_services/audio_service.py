@@ -2,6 +2,8 @@
 #
 # SPDX-FileCopyrightText: © 2025 Tenstorrent USA, Inc.
 
+import asyncio
+
 from config.settings import settings
 from domain.audio_processing_request import AudioProcessingRequest
 from model_services.base_service import BaseService
@@ -9,6 +11,8 @@ from model_services.cpu_workload_handler import CpuWorkloadHandler
 from telemetry.telemetry_client import TelemetryEvent
 from utils.audio_manager import combine_transcription_responses
 from utils.decorators import log_execution_time
+
+MIN_LANGUAGE_DETECTION_SECONDS = 0.5
 
 
 def create_audio_worker_context():
@@ -124,6 +128,45 @@ class AudioService(BaseService):
 
     def combine_results(self, results):
         return combine_transcription_responses(results)
+
+    async def process_segments(self, request: AudioProcessingRequest, segments):
+        """Detect language on the first speech segment, then reuse it."""
+        if request.language is not None:
+            return await super().process_segments(request, segments)
+
+        segment_requests = [
+            self.create_segment_request(request, segment, i)
+            for i, segment in enumerate(segments)
+        ]
+        minimum_detection_samples = int(
+            MIN_LANGUAGE_DETECTION_SECONDS * settings.default_sample_rate
+        )
+        first_speech_index = next(
+            (
+                index
+                for index, segment_request in enumerate(segment_requests)
+                if len(segment_request._audio_array) >= minimum_detection_samples
+            ),
+            max(
+                range(len(segment_requests)),
+                key=lambda index: len(segment_requests[index]._audio_array),
+            ),
+        )
+
+        first_request = segment_requests.pop(first_speech_index)
+        first_result = await self.process(first_request)
+        detected_language = first_result.language
+        if detected_language is None:
+            raise RuntimeError("Whisper did not return a detected language")
+
+        request.language = detected_language
+        for segment_request in segment_requests:
+            segment_request.language = detected_language
+        results = await asyncio.gather(
+            *(self.process(segment_request) for segment_request in segment_requests)
+        )
+        results.insert(first_speech_index, first_result)
+        return self.combine_results(results)
 
     def stop_workers(self):
         self.logger.info("Shutting down audio preprocessing workers")
